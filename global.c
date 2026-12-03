@@ -1,7 +1,7 @@
 /*
 Global Server Integration
 Author: Grish
-Version: 1.488global
+Version: 1.49global
 
 This program is free software; you can redistribute it and/or
 modify it under the terms of the GNU General Public License
@@ -22,7 +22,11 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #include "global.h"
 #include <stdint.h>
+#ifdef _WIN32
+#include <io.h>
+#else
 #include <unistd.h>
+#endif
 #include <time.h>
 
 // Vars
@@ -48,6 +52,7 @@ remote_map_best_times_record remote_map_best_times[MAX_REMOTE_HOSTS][MAX_HIGHSCO
 sorted_remote_map_best_times_record sorted_remote_map_best_times[(MAX_HIGHSCORES * MAX_REMOTE_HOSTS) + MAX_HIGHSCORES];
 AsyncStage *g_async_stages[MAX_ASYNC_STAGES];
 int g_num_async_stages = 0;
+static int remote_users_refresh_needed = 0;
 
 // ------------------- HTTP Stage init -------------------
 void AsyncStage_Init(void)
@@ -211,9 +216,14 @@ static void AsyncStage_Finish(AsyncStage *stage, int index)
 
 static double now_ms(void)
 {
+#ifdef _WIN32
+    extern double GetTimeSeconds(void);
+    return GetTimeSeconds() * 1000.0;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+#endif
 }
 
 static void AsyncStage_Drain(AsyncStage *stage, double frame_budget_ms, double start_time)
@@ -294,7 +304,11 @@ FILE *Open_File_RB_WB(char *filename)
 {
 	FILE *f = NULL;
 
+#ifdef _WIN32
+	if (_access(filename, 0) == 0)
+#else
 	if (access(filename, F_OK) == 0)
+#endif
 	{
 		f = fopen(filename, "rb+");
 		if (!f)
@@ -360,7 +374,11 @@ void HTTP_Get_File(char *url, char *local_filename, int timeout)
 		if (bytes_written > 0)
 		{
 			fflush(f);
+#ifdef _WIN32
+			_chsize_s(_fileno(f), bytes_written);
+#else
 			ftruncate(fileno(f), (off_t)bytes_written);
+#endif
 			fclose(f);
 		}
 		else
@@ -778,8 +796,141 @@ void Load_Remote_Users()
 	}
 }
 
+/* Find a remote user by host-local ID. */
+static int Remote_User_FindSlot(int host, int id)
+{
+	int k;
+
+	for (k = 0; k < MAX_USERS; k++)
+	{
+		if (remote_users[host][k].id == id)
+			return k;
+	}
+
+	return -1;
+}
+
+/* Merge newly downloaded users without replacing existing in-memory entries. */
+static void Merge_New_Remote_Users(void)
+{
+	FILE *f;
+	int host;
+	int id, map_completions, score;
+	int slot;
+	char name[64];
+	char filename[128];
+	cvar_t *tgame = gi.cvar("game", "", 0);
+
+	for (host = 0; host < MAX_REMOTE_HOSTS; host++)
+	{
+		sprintf(filename, "%s/global/maptimes/users.t.%s",
+				tgame->string, pGlobalHostName[host]);
+
+		f = fopen(filename, "rb");
+		if (!f)
+			continue;
+
+		while (fscanf(f, "%d %d %d %63s",
+					  &id, &map_completions, &score, name) == 4)
+		{
+			/* IDs are local to each host; zero marks an unused array slot. */
+			if (id <= 0 || Remote_User_FindSlot(host, id) >= 0)
+				continue;
+
+			for (slot = 0; slot < MAX_USERS; slot++)
+			{
+				if (remote_users[host][slot].id == 0)
+					break;
+			}
+
+			if (slot == MAX_USERS)
+				continue;
+
+			remote_users[host][slot].id = id;
+			remote_users[host][slot].map_completions = map_completions;
+			remote_users[host][slot].score = score;
+			strcpy(remote_users[host][slot].name, name);
+		}
+
+		fclose(f);
+	}
+}
+
+/* Fill any map-time names whose user records arrived in the refresh. */
+static void Resolve_Remote_Maptime_Names(void)
+{
+	int host, row, slot;
+
+	for (host = 0; host < MAX_REMOTE_HOSTS; host++)
+	{
+		for (row = 0; row < MAX_HIGHSCORES; row++)
+		{
+			if (remote_map_best_times[host][row].time <= 0)
+				break;
+
+			slot = Remote_User_FindSlot(host, remote_map_best_times[host][row].id);
+			if (slot >= 0)
+			{
+				strcpy(remote_map_best_times[host][row].name,
+					   remote_users[host][slot].name);
+			}
+		}
+	}
+}
+
+static void Load_Remote_Users_Refresh_Callback(void *ctx)
+{
+	(void)ctx;
+	Merge_New_Remote_Users();
+	Resolve_Remote_Maptime_Names();
+	Sort_Remote_Maptimes();
+	Download_Remote_Recordings_Async(level.mapname);
+}
+
+/* Download users.t only; unlike the full sync callback, this does not chain
+ * into another map-times download. */
+static qboolean Download_Remote_Users_Refresh_Async(void)
+{
+	AsyncStage *stage;
+	int host;
+	char url[256];
+	char filename[128];
+	cvar_t *tgame;
+
+	/* An active refresh already owns the sort/recordings continuation. */
+	if (AsyncStage_Find("users_refresh_download"))
+		return true;
+
+	tgame = gi.cvar("game", "", 0);
+	stage = AsyncStage_Create("users_refresh_download",
+							  Load_Remote_Users_Refresh_Callback, NULL, 0);
+	if (!stage)
+		return false;
+
+	for (host = 0; host < MAX_REMOTE_HOSTS; host++)
+	{
+		if (strlen(pGlobalHostName[host]) < 1 ||
+			strcmp(pGlobalHostName[host], "default") == 0 ||
+			strlen(pGlobalHostUrl[host]) < 12)
+		{
+			continue;
+		}
+
+		sprintf(url, "%s/%d/users.t",
+				pGlobalHostUrl[host], *pGlobalHostPort[host]);
+		sprintf(filename, "%s/global/maptimes/users.t.%s",
+				tgame->string, pGlobalHostName[host]);
+		AsyncStage_AddFile(stage, url, filename);
+	}
+
+	return true;
+}
+
 void Load_Remote_Maptimes_Callback(void *ctx) {	
 	Load_Remote_Maptimes(level.mapname);
+	if (remote_users_refresh_needed && Download_Remote_Users_Refresh_Async())
+		return; /* The users-refresh callback continues the load pipeline. */
+
 	Sort_Remote_Maptimes();
 	Download_Remote_Recordings_Async(level.mapname);
 }
@@ -819,6 +970,7 @@ void Load_Remote_Maptimes(char *mapname)
 	}
 
 	// reset the best times records
+	remote_users_refresh_needed = 0;
 	memset(remote_map_best_times, 0, sizeof(remote_map_best_times));
 
 	// up to n remote host times only..
@@ -869,13 +1021,14 @@ void Load_Remote_Maptimes(char *mapname)
 			remote_map_best_times[i][j].time = rmaptime;
 			remote_map_best_times[i][j].id = ruid;
 			remote_map_best_times[i][j].completions = rcompletions;
-			for (k = 0; k < MAX_USERS; k++)
+			k = Remote_User_FindSlot(i, ruid);
+			if (k >= 0)
 			{
-				if (ruid == remote_users[i][k].id)
-				{
-					strcpy(remote_map_best_times[i][j].name, remote_users[i][k].name);
-					break; // name found, break inner for loop
-				}
+				strcpy(remote_map_best_times[i][j].name, remote_users[i][k].name);
+			}
+			else
+			{
+				remote_users_refresh_needed = 1;
 			}
 			j++;
 			if (j == MAX_HIGHSCORES)
